@@ -1,0 +1,10 @@
+# Trained networks: hundreds of MB
+checkpoints/
+*.pt
+
+# Saved planes for the figures
+*.npz
+
+# Python
+__pycache__/
+*.pyc

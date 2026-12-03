@@ -1,0 +1,463 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+  \usepackage[utf8]{inputenc}
+  \usepackage{lmodern}
+\fi
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\setlist{itemsep=2pt, topsep=4pt}
+
+% File names, functions and commands. It accepts underscores as they are.
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+
+\title{Guide to the code\\[4pt]
+\large Compression of 3D turbulent boundary layers\\
+MMAE 506, Fluids Challenge 1.2}
+\author{Pablo Lecocq Rael \and Irene Segura Cubells \and Pablo Canela}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+This guide explains what each file of the code does and why it is written that
+way. It is meant to be read with the code open next to it. The results and their
+discussion are in the report.
+
+\section{What the code does}
+
+Each snapshot of the boundary layer has 4,194,304 values. The program stores it
+with a few hundred numbers and reconstructs it. In the report these numbers are
+called the code of the snapshot. The program does this with two methods and
+measures both with the same error metric.
+
+\begin{itemize}
+  \item \textbf{POD}, the linear reference method.
+  \item \textbf{A 3D convolutional autoencoder.} We train several versions of
+        it. The only difference between them is the pooling.
+\end{itemize}
+
+\section{The files}
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+File & What it does & Used by \\
+\midrule
+\code{config.py}   & Every fixed choice: file locations, networks, training protocol & All \\
+\code{data.py}     & Loads the data, splits it and prepares the batches & \code{train}, \code{evaluate}, \code{pod} \\
+\code{model.py}    & Defines the network & \code{train}, \code{evaluate} \\
+\code{metrics.py}  & Computes the error & \code{evaluate}, \code{pod} \\
+\code{train.py}    & Trains one network & Run from the terminal \\
+\code{evaluate.py} & Measures a trained network & Run from the terminal \\
+\code{pod.py}      & Computes the POD and measures it & Run from the terminal \\
+\code{figures.py}  & Draws the figures of the report from the results & Run from the terminal \\
+\code{run_all.py}  & Runs everything, one step after another & Run from the terminal \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The first four files are building blocks. They are not run, only imported. The
+last five are the programs that are run from the terminal. The code has about
+900 lines in total.
+
+The code creates three folders.
+
+\begin{itemize}
+  \item \code{checkpoints/} holds the trained networks.
+  \item \code{results/} holds the errors of each method, as JSON files, and the
+        planes that the figures need.
+  \item \code{figures/} holds the figures, as PDF for the report and as PNG for
+        the slides.
+\end{itemize}
+
+\section{The path of one snapshot}
+
+\begin{enumerate}
+  \item \code{data.load_snapshots} reads the 500 snapshots of the challenge file
+        and keeps them in memory.
+  \item \code{data.split} says which snapshots are for training and which are
+        for validation. The first 450 are for training and the last 50 are for
+        validation.
+  \item \code{data.to_network} takes a few snapshots, moves them to the GPU and
+        scales them to values between 0 and 1.
+  \item \code{model.Autoencoder.encode} compresses them into the code.
+  \item \code{model.Autoencoder.decode} reconstructs them from the code.
+  \item \code{evaluate.reconstruct} undoes the scaling and returns the
+        reconstruction in the original units.
+  \item \code{metrics.ErrorMeter} compares the original with the reconstruction
+        and adds up the error.
+\end{enumerate}
+
+Training repeats steps 3 to 5 many times. After each batch it corrects the
+weights of the network, so that the reconstruction becomes closer to the
+original.
+
+\section{File by file}
+
+\subsection{\texttt{config.py}}
+
+This file has no logic. It is the list of the choices of the project, each one
+with its comment.
+
+\begin{itemize}
+  \item \textbf{Files.} \code{DATA_FILE} is the data file of the challenge. It
+        is not copied into the code folder because it takes 16.8 GB.
+  \item \textbf{Networks.} \code{NETWORKS} is a dictionary. The key is the size
+        of the code along $z$, $y$ and $x$. The value is the pooling of the six
+        blocks. For example, \code{'222,222,222,222,121,111'} means that the
+        first four blocks halve the three directions, the fifth block halves
+        only $y$, and the sixth block halves nothing. The result is a code of
+        $16 \times 2 \times 16$ values.
+  \item \textbf{Protocol.} Seed, batch size, learning rate, patience. They are
+        the same for every network.
+\end{itemize}
+
+The dictionary holds the four networks of the main comparison and one extra
+network, \code{16x8x16}. To add a new network, it is enough to add one line to
+\code{NETWORKS}.
+
+The file also has four short functions. \code{run_name} and
+\code{checkpoint_file} build the name of a run and of its files.
+\code{read_seed} and \code{read_mirror} read the options \code{--seed} and
+\code{--mirror} from the command line.
+
+\subsection{\texttt{data.py}}
+
+\begin{itemize}
+  \item \code{load_snapshots} reads the data and returns three things: the
+        snapshots \code{A}, the heights \code{y} and the weights \code{dy}. The
+        weights are needed because the grid is finer near the wall. Each height
+        counts in the error in proportion to its spacing. This is the rule of
+        the official evaluation script.
+  \item \code{load_grid} returns the coordinates of the grid. Only the figures
+        use it.
+  \item \code{load_snapshot} reads a single snapshot from the file. Only the
+        figure of the mirror uses it.
+  \item \code{split} returns the number of training snapshots, the indices of
+        the validation set, and a sample of 50 training snapshots. The sample
+        is used to measure the training error without going through all 450.
+  \item \code{to_network} prepares a batch for the network.
+\end{itemize}
+
+The order of the axes of \code{A} is snapshot, $z$, $y$, $x$. This is the order
+in which Python reads the file. It is the reverse of the order in MATLAB.
+
+The data are stored as 64-bit numbers. The code keeps them in memory as 32-bit
+numbers, which takes 8.4 GB instead of 16.8 GB.
+
+\subsection{\texttt{model.py}}
+
+\begin{itemize}
+  \item \code{parse_pool} turns the text \code{'222,212'} into a list of
+        tuples.
+  \item \code{code_shape} computes the size of the code from the pooling.
+  \item \code{Autoencoder} is the network. It has two halves.
+  \begin{itemize}
+    \item The \textbf{encoder} has six blocks. Each block is a convolution, a
+          batch normalization, a ReLU and an average pooling. At the end, one
+          more convolution leaves a single channel. That channel is the code.
+    \item The \textbf{decoder} is the mirror of the encoder. Each block has a
+          transposed convolution, which undoes the pooling, and then a normal
+          convolution. A last convolution returns to one channel.
+  \end{itemize}
+\end{itemize}
+
+The only thing that changes between our networks is the argument \code{pool}.
+
+\subsection{\texttt{metrics.py}}
+
+This file has one class, \code{ErrorMeter}. It works like a counter.
+
+\begin{enumerate}
+  \item Create one meter.
+  \item Call \code{add} with each original snapshot and its reconstruction.
+  \item Call \code{result}. It returns three measures.
+  \begin{itemize}
+    \item \code{rrmse} is the official error of the challenge.
+    \item \code{turbulence} is the fraction of the energy of the fluctuations
+          that is recovered. A method that returns only the mean field gets 0.
+    \item \code{turbulence_by_height} is the same measure at each height.
+  \end{itemize}
+\end{enumerate}
+
+POD and the networks use this same class. In this way the two methods are
+always measured with the same rule.
+
+\subsection{\texttt{train.py}}
+
+\begin{itemize}
+  \item \code{make_optimizer} creates the Adam optimizer with the L2
+        regularization.
+  \item \code{loss_function} is the loss: the squared error between the output
+        and the input.
+  \item \code{train} does the rest, in this order.
+  \begin{enumerate}
+    \item It fixes the seeds and loads the data.
+    \item It computes the minimum and the maximum of the training set, which
+          are used for the scaling.
+    \item It creates the network and the optimizer.
+    \item If a previous run was interrupted, it continues from its last epoch.
+    \item It repeats epochs until the stopping rule is met. The rule is 50
+          epochs without a better validation error, with a limit of 650 epochs.
+    \item After each epoch it saves the network. Every 10 epochs it measures
+          the validation error. If this error is the best so far, it saves the
+          network in a second file.
+  \end{enumerate}
+\end{itemize}
+
+With the option \code{--seed N} the same network is trained again with other
+initial weights and another order of the snapshots. The files of that run have
+the seed in their name, for example \code{ae_16x2x16_seed1.pt}. Without the
+option the seed is 0.
+
+With the option \code{--mirror} every epoch uses each training snapshot twice:
+once as it is and once reflected in $z$. An epoch then has 900 samples instead
+of 450, so the network gets twice the weight updates in each epoch. The
+reflected copies are made on the GPU when the batch is built, so the memory
+does not grow. The reflection reverses the order of the points along $z$. The
+values of $u$ keep their sign, because a reflection in $z$ changes the sign of
+$w$ only. The validation set is never reflected. The files of that run have
+\code{_mirror} in their name.
+
+\subsection{\texttt{evaluate.py}}
+
+\begin{itemize}
+  \item \code{reconstruct} compresses and reconstructs a few snapshots.
+  \item \code{measure} goes through a list of snapshots and returns their
+        error.
+  \item \code{recalibrate_batchnorm} computes the statistics of the batch
+        normalization again. Section~\ref{sec:batchnorm} explains why.
+  \item \code{time_codec} measures the time to compress and the time to
+        reconstruct, as two separate times.
+  \item \code{save_planes} saves two planes of one validation snapshot for the
+        figures.
+  \item \code{evaluate} puts everything together and writes the result file.
+\end{itemize}
+
+The result file is \code{results/ae_<name>.json}. It holds the size of the code,
+the compression ratio, the best epoch, the errors on validation and on
+training, the two times, and the history of the training.
+
+\subsection{\texttt{pod.py}}
+
+This file has one function, \code{pod}, with four steps. The steps are numbered
+in the code.
+
+\begin{enumerate}
+  \item It computes the matrix \code{G} of inner products between snapshots.
+  \item It computes the eigenvectors of \code{G}. They give the modes, ordered
+        by energy.
+  \item It computes the code of each snapshot and the weights that reconstruct
+        it.
+  \item It reconstructs the snapshots and measures the error with
+        \code{ErrorMeter}.
+\end{enumerate}
+
+It writes one file \code{results/pod_<N>.json} for each number of modes: 50,
+100, 200 and 400.
+
+\subsection{\texttt{figures.py}}
+
+This file computes nothing. It reads the files of \code{results/} and draws. It
+takes a few seconds and it does not use the GPU. There is one function for each
+figure. Only \code{figure_mirror} reads the data file, to take one snapshot.
+
+\begin{table}[h]
+\centering
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Function & File & What it shows \\
+\midrule
+\code{figure_network} & \code{fig_network} & Block diagram of one network, drawn from its pooling in \code{config.py} \\
+\code{figure_data} & \code{fig_data} & One snapshot: a plane $xy$ and a plane $xz$ near the wall \\
+\code{figure_ratio} & \code{fig_ratio} & Validation error against compression ratio, for POD and the four networks \\
+\code{figure_heights} & \code{fig_heights} & Reconstructed turbulence at each height \\
+\code{figure_reconstruction} & \code{fig_reconstruction} & The original and two reconstructions at $y^+ = 10$ \\
+\code{figure_training} & \code{fig_training} & Training loss and validation error at each epoch \\
+\code{figure_mirror} & \code{fig_mirror} & One plane $yz$ of a snapshot and the same plane reflected in $z$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+All the figures use the same styles, which are in the dictionary \code{STYLE}.
+
+\begin{itemize}
+  \item The colour says how many points the code has in $y$. Blue is 2 and
+        orange is 8.
+  \item The line says how many values the code stores. Solid is 512 and dashed
+        is 128.
+  \item POD is always a grey dotted line.
+\end{itemize}
+
+In this way each network looks the same in every figure, also when the report
+is printed in black and white.
+
+The axes of the planes are in wall units. The function \code{wall_units}
+multiplies the grid by \code{config.Y_TO_YPLUS}.
+
+\code{figure_training} has two panels because the training loss and the RRMSE
+are different quantities and cannot share one axis. The vertical line marks the
+best epoch.
+
+\subsection{\texttt{run\_all.py}}
+
+It loads the data once and runs POD, every network of \code{config.NETWORKS},
+the three extra runs and the figures. The extra runs are the repetitions of
+\code{16x2x16} and \code{8x8x8} with seed 1 and the run of \code{16x2x16} with
+the mirror. A network that is already trained is not trained again:
+\code{train} sees that the stopping rule is already met and does nothing.
+
+\section{Choices that are not obvious}
+
+\subsection{Micro-batches and gradient accumulation}
+
+The baseline network of the challenge trains with batches of 12 snapshots. Our
+GPU has 8 GB of memory and 12 snapshots do not fit at once. We pass 4 snapshots
+and compute their gradient without changing the weights. Then we pass 4 more,
+and 4 more. The three gradients add up, and then we change the weights once.
+The result is the same update as with a real batch of 12.
+
+In the code this is the double loop of \code{train.py}. The call
+\code{loss.backward()} is inside the small loop and \code{optimizer.step()} is
+outside.
+
+\subsection{Mixed precision}
+
+The lines \code{with torch.autocast('cuda', dtype=torch.bfloat16)} make the
+network compute with 16-bit numbers instead of 32-bit numbers. This uses less
+memory and it is faster. The error is always measured with 64-bit numbers.
+
+\subsection{No ReLU on the code}
+
+The baseline network applies a ReLU to the code. With a single channel, the
+code started almost all negative. The ReLU set it to zero, the gradient became
+zero, and the network did not learn. We removed this ReLU. The last layer of
+the decoder has no ReLU either.
+
+\subsection{Initial weights}
+
+The baseline is written in MATLAB, which starts with Glorot weights and zero
+biases. PyTorch uses another rule by default. \code{model.py} sets the MATLAB
+rule by hand, so that our network starts like the baseline.
+
+\subsection{The batch normalization is recomputed before the evaluation}
+\label{sec:batchnorm}
+
+During training, each batch-normalization layer keeps a moving average of the
+mean and the variance of its inputs. With micro-batches of 4 this average is
+noisy. Before the evaluation, \code{recalibrate_batchnorm} passes the 450
+training snapshots through the network and computes the average over all of
+them. MATLAB does the same when the training ends.
+
+\subsection{The loss adds, it does not average}
+
+\code{loss_function} adds the squared error over the grid points of each
+snapshot. It does not average it. This is the convention of MATLAB. It matters
+because it fixes the weight of the L2 regularization against the error.
+
+\subsection{Two files for each run}
+
+\begin{itemize}
+  \item \code{ae_<name>.pt} is the last epoch, with the state of the optimizer.
+        It is used to continue an interrupted run.
+  \item \code{ae_<name>_best.pt} is the epoch with the best validation error.
+        It is the one that we evaluate.
+\end{itemize}
+
+The history of the training is taken from the first file, because the second
+one stops at the best epoch.
+
+\subsection{POD does not store the modes}
+
+One mode has 4.2 million values, so 400 modes would take more than 13 GB. Each
+mode is a combination of the 450 training snapshots. For this reason everything
+can be computed from the matrix \code{G}, which has only 450 rows and 450
+columns. The fields are read in slabs of 8 planes in $z$ to keep the memory
+low.
+
+\section{How to run the code}
+
+The data file \code{Challenge1.2_train.h5} comes from the Fluids Challenge. Set
+its location in \code{config.py} or in the environment variable
+\code{CHALLENGE12_DATA}. Then run these commands from the code folder.
+
+\begin{verbatim}
+pip install -r requirements.txt
+python pod.py                        POD, CPU only, a few minutes
+python train.py 16x2x16              train one network
+python evaluate.py 16x2x16           measure it
+python evaluate.py                   measure every network
+python train.py 16x2x16 --seed 1     repeat a run with another seed
+python evaluate.py 16x2x16 --seed 1  measure the repetition
+python train.py 16x2x16 --mirror     train with the mirror in z
+python evaluate.py 16x2x16 --mirror  measure that run
+python figures.py                    draw the figures, a few seconds
+python run_all.py                    everything
+\end{verbatim}
+
+The names of the networks are \code{16x2x16}, \code{8x8x8}, \code{8x2x8},
+\code{4x8x4} and \code{16x8x16}.
+
+Training needs a GPU with 8 GB of memory and about 12 GB of RAM. On our laptop,
+with an RTX 4060, one epoch takes about 66 seconds and one network takes between
+3 and 5.5 hours. With the mirror one epoch takes about 130 seconds and the run
+took 6 hours. If a training run is interrupted, the same command continues from
+the last finished epoch.
+
+\section{Checks}
+
+The four networks of the main comparison were trained with our first scripts.
+Later we cleaned the code into the files of this folder. We checked that the
+clean code gives the same numbers. The network \code{16x8x16}, the two
+repetitions with seed 1 and the run with the mirror were trained with the code
+of this folder.
+
+\begin{itemize}
+  \item \textbf{Evaluation.} We evaluated the same four trained networks with
+        the clean code. The errors agree with the old ones to six decimal
+        places.
+  \item \textbf{POD.} We computed it again from zero. It also agrees to six
+        decimal places.
+  \item \textbf{Training.} We trained the \code{8x8x8} network from zero for 2
+        epochs and compared the loss with the original run.
+        Table~\ref{tab:check} shows the result. The difference is 0.2\,\%. It
+        is not exactly zero because the operations of the GPU do not give the
+        same bits in every run.
+  \item \textbf{Continuing a run.} We stopped that training and ran the command
+        again. It continued from epoch 3.
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Epoch & Loss with the clean code & Loss of the original run \\
+\midrule
+1 & 131,245.64 & 131,488.16 \\
+2 & 17,391.08 & 17,432.91 \\
+\bottomrule
+\end{tabular}
+\caption{Training loss of the \texttt{8x8x8} network in the first two epochs.}
+\label{tab:check}
+\end{table}
+
+\section{What is not in this folder}
+
+This folder holds only the code behind the main results of the report: POD, the
+networks of the comparison and the extra runs. The report also describes some
+earlier tests, in the section ``Other things we tried''. These are the baseline
+network with five blocks, a first test of the mirror in $z$, the first pooling
+tests and the hybrid of POD with a network. They were run with our first
+scripts, which are not part of this folder.
+
+\end{document}
